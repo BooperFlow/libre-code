@@ -8,7 +8,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
+import subprocess
 import tempfile
 import threading
 import traceback
@@ -16,9 +18,11 @@ import urllib.request
 
 import uno
 import unohelper
-from com.sun.star.awt import XCallback
+from com.sun.star.awt import (
+    XActionListener, XCallback, XKeyListener, XTopWindowListener, XWindowListener)
 from com.sun.star.lang import IllegalArgumentException
-from com.sun.star.task import XInteractionHandler, XJob
+from com.sun.star.task import XInteractionHandler, XJob, XJobExecutor
+from com.sun.star.document import XUndoAction
 from com.sun.star.ucb import XCommandEnvironment
 
 SOCKET = os.environ.get("LIBRE_CODE_SOCKET") or os.path.expanduser(
@@ -42,33 +46,46 @@ def items(container):
         yield e.nextElement()
 
 
-def is_writer(comp):
-    return hasattr(comp, "supportsService") and comp.supportsService(
-        "com.sun.star.text.TextDocument")
+KINDS = {
+    "text document": "com.sun.star.text.TextDocument",
+    "spreadsheet": "com.sun.star.sheet.SpreadsheetDocument",
+    "presentation": "com.sun.star.presentation.PresentationDocument",
+}
 
 
-def writer_docs(desktop):
-    return [c for c in items(desktop.Components) if is_writer(c)]
+def kind(comp):
+    if hasattr(comp, "supportsService"):
+        for name, service in KINDS.items():
+            if comp.supportsService(service):
+                return name
+    return None
 
 
-def get_doc(desktop, args, edit=False):
-    docs = writer_docs(desktop)
+def open_docs(desktop):
+    return [c for c in items(desktop.Components) if kind(c)]
+
+
+def get_doc(desktop, args, edit=False, only=None):
+    docs = open_docs(desktop)
     if not docs:
-        raise ToolError("No Writer document is open in LibreOffice.")
+        raise ToolError("No document is open in LibreOffice.")
     wanted = args.get("document")
     if wanted:
-        found = [d for d in docs if wanted in (d.Title, d.URL)]
+        found = [d for d in docs if wanted in (d.Title, d.URL, d.RuntimeUID)]
         if len(found) != 1:
             raise ToolError("%d open documents match %r. Open: %s" % (
                 len(found), wanted, ", ".join(d.URL or d.Title for d in docs)))
         doc = found[0]
     else:
         doc = desktop.getCurrentComponent()
-        if not is_writer(doc):
+        if not kind(doc):
             if len(docs) > 1:
                 raise ToolError("Several documents are open; pass `document`: "
                                 + ", ".join(d.URL or d.Title for d in docs))
             doc = docs[0]
+    if only and kind(doc) not in only:
+        raise ToolError("%s is a %s; this tool needs a %s." % (
+            doc.Title, kind(doc), " or ".join(only)))
     if edit and doc.isReadonly():
         raise ToolError("%s is open read-only." % doc.Title)
     return doc
@@ -114,8 +131,48 @@ def runs(par, deleted):
     return out, deleted
 
 
+def shape_entries(shape, name, slide):
+    if hasattr(shape, "getCount"):  # a group
+        for i in range(shape.getCount()):
+            yield from shape_entries(shape.getByIndex(i), "%s.%d" % (name, i + 1), slide)
+    elif shape.supportsService("com.sun.star.drawing.TableShape"):
+        grid = shape.Model
+        for r in range(grid.RowCount):
+            for c in range(grid.ColumnCount):
+                cell = grid.getCellByPosition(c, r)
+                yield Entry("%s!r%dc%d" % (name, r + 1, c + 1), cell,
+                            [(cell.String, False)], slide)
+    elif hasattr(shape, "getString"):
+        yield Entry(name, shape, [(shape.String, False)], slide)
+
+
+def slide_entries(page, n):
+    out = []
+    for i in range(page.getCount()):
+        out += shape_entries(page.getByIndex(i), "s%d.%d" % (n, i + 1), n)
+    notes = page.getNotesPage()
+    for i in range(notes.getCount()):
+        shape = notes.getByIndex(i)
+        if shape.ShapeType == "com.sun.star.presentation.NotesShape":
+            out.append(Entry("notes%d" % n, shape, [(shape.String, False)], n))
+    return out
+
+
+def slides(doc):
+    """(page, entry standing for the whole slide, entries of its texts)"""
+    out = []
+    for i in range(doc.DrawPages.getCount()):
+        page = doc.DrawPages.getByIndex(i)
+        entries = slide_entries(page, i + 1)
+        whole = Entry("slide%d" % (i + 1), page, [("\n".join(e.text for e in entries), False)], i + 1)
+        out.append((page, whole, entries))
+    return out
+
+
 def snapshot(doc):
-    """Every body paragraph and table cell, in order."""
+    """Every paragraph and table cell of a text document, or every text of a presentation."""
+    if kind(doc) == "presentation":
+        return [e for _, _, entries in slides(doc) for e in entries]
     tracked = doc.getRedlines().createEnumeration().hasMoreElements()
     out, deleted = [], False
     for n, block in enumerate(items(doc.Text), 1):
@@ -204,49 +261,184 @@ def plan(old, new, cursor):
     for a, b, repl in changes(old, new):
         cur = cursor(a, b)
         if b > a:
-            for par in items(cur):
+            in_slide = not hasattr(cur, "createEnumeration")
+            for par in items(cur.getText() if in_slide else cur):
                 for portion in items(par):
-                    kind = portion.TextPortionType
-                    if kind in ("TextField", "Footnote", "Frame", "ContentControl"):
+                    if in_slide and portion.String not in cur.String:
+                        continue
+                    what = portion.TextPortionType
+                    if what in ("TextField", "Footnote", "Frame", "ContentControl"):
                         raise ToolError(
                             "The text being replaced (%r) contains a %s that would be lost. "
                             "Nothing was edited; change the text around it."
-                            % (cur.String[:80], kind))
+                            % (cur.String[:80], what))
         out.append((cur, repl))
     return out
 
 
 def apply(planned):
-    for cur, repl in planned:
+    for cur, repl in reversed(planned):  # cursors in slides do not follow earlier edits
         if cur.isCollapsed():
             cur.getText().insertString(cur, repl, False)
         else:
             cur.setString(repl)
 
 
+CHAR_PROPS = ("CharWeight", "CharPosture", "CharUnderline", "CharHeight", "CharFontName", "CharColor")
+
+
+def capture(rng):
+    """Text and formatting of a slide text, for undo."""
+    pieces, pos = [], 0
+    for par in items(rng):
+        begin = pos
+        for portion in items(par):
+            end = pos + len(portion.String)
+            pieces.append((pos, end, {n: portion.getPropertyValue(n) for n in CHAR_PROPS}))
+            pos = end
+        pieces.append((begin, pos, {"ParaAdjust": par.ParaAdjust}))
+        pos += 1  # paragraph break
+    return rng.getString(), pieces
+
+
+def restore(rng, state):
+    if capture(rng) == state:
+        return
+    text, pieces = state
+    apply(plan(rng.getString(), text, lambda a, b: span(rng, a, b)))
+    for a, b, props in pieces:
+        cur = span(rng, a, b)
+        for name, value in props.items():
+            cur.setPropertyValue(name, value)
+
+
+class SlideUndo(unohelper.Base, XUndoAction):
+    """Impress does not record API edits, so they bring their own undo."""
+    Title = "Claude Code"
+
+    def __init__(self, undo, redo):
+        self._undo, self._redo = undo, redo
+
+    def undo(self):
+        self._undo()
+
+    def redo(self):
+        self._redo()
+
+
 class undo_step:
-    def __init__(self, doc):
-        self.manager = doc.getUndoManager()
+    """Makes everything inside it one Ctrl+Z. `entries`: the slide texts about to change."""
+
+    def __init__(self, doc, entries=()):
+        self.doc, self.manager = doc, doc.getUndoManager()
+        self.entries = entries if kind(doc) == "presentation" else ()
 
     def __enter__(self):
-        self.manager.enterUndoContext("Claude Code")
+        if self.entries:
+            self.before = {e.name: capture(e.rng) for e in self.entries}
+            self.manager.lock()
+        else:
+            self.manager.enterUndoContext("Claude Code")
 
     def __exit__(self, *exc):
-        self.manager.leaveUndoContext()
+        if not self.entries:
+            self.manager.leaveUndoContext()
+            return
+        self.manager.unlock()
+        doc, before = self.doc, self.before
+        after = {e.name: capture(e.rng) for e in self.entries}
+
+        def put(states):  # by name: redoing "add slides" creates new shape objects
+            for e in snapshot(doc):
+                if e.name in states:
+                    restore(e.rng, states[e.name])
+        self.manager.addUndoAction(SlideUndo(lambda: put(before), lambda: put(after)))
 
 
 # ---------- tools ----------
 
 def list_documents(desktop, args):
     current = desktop.getCurrentComponent()
-    return "\n".join("%s%s%s%s" % (
-        d.Title, " <%s>" % d.URL if d.URL else " (never saved)",
+    return "\n".join("%s (%s)%s%s%s" % (
+        d.Title, kind(d), " <%s>" % d.URL if d.URL else " (never saved)",
         " [active]" if d == current else "", " [unsaved changes]" if d.isModified() else "")
-        for d in writer_docs(desktop)) or "No Writer document is open."
+        for d in open_docs(desktop)) or "No document is open."
+
+
+def read_slides(doc, first, count):
+    lines = ["%s: %d slides" % (doc.Title, doc.DrawPages.getCount())]
+    for page, whole, entries in slides(doc)[first - 1:first - 1 + count]:
+        lines.append("-- [%s] --" % whole.id)
+        for e in entries:
+            role = getattr(e.rng, "ShapeType", "cell").rpartition(".")[2]
+            lines.append("[%s] {%s} %s" % (e.id, role, e.text))
+    return "\n".join(lines)
+
+
+def get_sheet(doc, args):
+    name = args.get("sheet")
+    if not name:
+        return doc.CurrentController.ActiveSheet
+    if not doc.Sheets.hasByName(name):
+        raise ToolError("No sheet %r. Sheets: %s" % (name, ", ".join(doc.Sheets.ElementNames)))
+    return doc.Sheets.getByName(name)
+
+
+def get_range(sheet, name):
+    try:
+        return sheet.getCellRangeByName(name)
+    except uno.getClass("com.sun.star.uno.RuntimeException"):
+        raise ToolError("%r is not a cell range like A1:C5." % name)
+
+
+def column(n):
+    out = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
+def read_cells(sheet, rng, limit=5000):
+    a = rng.RangeAddress
+    width = a.EndColumn - a.StartColumn + 1
+    height = a.EndRow - a.StartRow + 1
+    shown = min(height, max(1, limit // width))
+    lines = []
+    for r in range(shown):
+        row = []
+        for c in range(min(width, limit)):
+            cell = rng.getCellByPosition(c, r)
+            formula = cell.Formula
+            if formula:
+                name = column(a.StartColumn + c) + str(a.StartRow + r + 1)
+                row.append("%s: %s%s" % (name, cell.String, " {%s}" % formula
+                                         if cell.Type.value == "FORMULA" else ""))
+        if row:
+            lines.append(" | ".join(row))
+    if shown < height or width > limit:
+        lines.append("(cut short: ask for a smaller `range`)")
+    return "\n".join(lines) or "(empty)"
+
+
+def read_spreadsheet(doc, args):
+    sheet = get_sheet(doc, args)
+    used = sheet.createCursor()
+    used.gotoStartOfUsedArea(False)
+    used.gotoEndOfUsedArea(True)
+    rng = get_range(sheet, args["range"]) if args.get("range") else used
+    return "%s: sheets %s. Sheet %s, used area %s\n%s" % (
+        doc.Title, ", ".join(doc.Sheets.ElementNames), sheet.Name,
+        used.AbsoluteName.rpartition(".")[2].replace("$", ""), read_cells(sheet, rng))
 
 
 def read_document(desktop, args):
     doc = get_doc(desktop, args)
+    if kind(doc) == "spreadsheet":
+        return read_spreadsheet(doc, args)
+    if kind(doc) == "presentation":
+        return read_slides(doc, max(1, int(args.get("start", 1))), int(args.get("count", 200)))
     first, count = max(1, int(args.get("start", 1))), int(args.get("count", 200))
     entries = snapshot(doc)
     total = entries[-1].block
@@ -269,6 +461,19 @@ def read_document(desktop, args):
 def get_selection(desktop, args):
     doc = get_doc(desktop, args)
     sel = doc.getCurrentSelection()
+    if kind(doc) == "spreadsheet":
+        if hasattr(sel, "RangeAddress"):
+            return "Selected %s\n%s" % (
+                sel.AbsoluteName, read_cells(sel.Spreadsheet, sel, 500))
+        return "Selected %s" % getattr(sel, "RangeAddressesAsString", "an object, not cells")
+    if kind(doc) == "presentation":
+        out = ["Current slide: %d" % doc.CurrentController.CurrentPage.Number]
+        if hasattr(sel, "getCount"):
+            chosen = [sel.getByIndex(i) for i in range(sel.getCount())]
+            out += ["Selected [%s] %s" % (e.id, e.text) for e in snapshot(doc) if e.rng in chosen]
+        elif hasattr(sel, "getString"):
+            out.append("Selected text: " + sel.getString())
+        return "\n".join(out)
     if sel is None or not sel.supportsService("com.sun.star.text.TextRanges"):
         return "No text is selected (a table, image or other object may be)."
     out = []
@@ -310,10 +515,26 @@ def is_deleted(doc, rng):
     return False
 
 
+def replace_in_slides(doc, args):
+    old, new = args["old"], args["new"]
+    entries = [e for e in snapshot(doc) if old in e.text]
+    count = sum(e.text.count(old) for e in entries)
+    if not count:
+        raise ToolError("Text not found.")
+    if count > 1 and not args.get("all"):
+        raise ToolError("Found %d times. Give more context or set all=true." % count)
+    planned = [p for e in entries for p in plan(e.text, e.text.replace(old, new), e.cursor)]
+    with undo_step(doc, entries):
+        apply(planned)
+    return "Replaced %d occurrence(s) in %s." % (count, doc.Title)
+
+
 def replace_text(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
+    doc = get_doc(desktop, args, edit=True, only=("text document", "presentation"))
     if not args["old"]:
         raise ToolError("`old` is empty.")
+    if kind(doc) == "presentation":
+        return replace_in_slides(doc, args)
     search = doc.createSearchDescriptor()
     search.SearchString = args["old"]
     search.SearchCaseSensitive = True
@@ -332,7 +553,7 @@ def replace_text(desktop, args):
 
 
 def edit_paragraphs(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
+    doc = get_doc(desktop, args, edit=True, only=("text document", "presentation"))
     edits = args["edits"]
     targets = resolve(doc, [e["id"] for e in edits])
     planned = []
@@ -340,8 +561,9 @@ def edit_paragraphs(desktop, args):
         new = e["text"].replace("\r", "")
         for cur, repl in plan(target.text, new, target.cursor):
             # In a cell a newline separates paragraphs; in a paragraph it is a line break.
-            planned.append((cur, repl.replace("\n", "\r") if "!" in e["id"] else repl))
-    with undo_step(doc):
+            planned.append((cur, repl.replace("\n", "\r")
+                            if target.table else repl))
+    with undo_step(doc, targets):
         apply(planned)
     names = {t.name for t in targets}
     return "Edited %d paragraph(s) in %s. New ids: %s" % (
@@ -356,7 +578,7 @@ def check_style(doc, style):
 
 
 def insert_paragraphs(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
+    doc = get_doc(desktop, args, edit=True, only=("text document",))
     new = args["paragraphs"]
     for p in new:
         check_style(doc, p.get("style"))
@@ -395,7 +617,7 @@ def insert_paragraphs(desktop, args):
 
 
 def delete_paragraphs(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
+    doc = get_doc(desktop, args, edit=True, only=("text document",))
     if any("!" in i for i in args["ids"]):
         raise ToolError("Table cells cannot be deleted; empty them with edit_paragraphs.")
     targets = resolve(doc, list(dict.fromkeys(args["ids"])))
@@ -418,8 +640,11 @@ def delete_paragraphs(desktop, args):
 
 
 def format_text(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
-    check_style(doc, args.get("style"))
+    doc = get_doc(desktop, args, edit=True, only=("text document", "presentation"))
+    if kind(doc) == "text document":
+        check_style(doc, args.get("style"))
+    elif args.get("style"):
+        raise ToolError("Paragraph styles exist only in text documents.")
     props = {}
     if "bold" in args:
         props["CharWeight"] = 150.0 if args["bold"] else 100.0
@@ -438,8 +663,8 @@ def format_text(desktop, args):
         props["ParaAdjust"] = uno.Enum("com.sun.star.style.ParagraphAdjust", {
             "left": "LEFT", "right": "RIGHT", "center": "CENTER", "justify": "BLOCK",
         }[args["align"]])
-    ranges = []
-    for target in resolve(doc, args["ids"]):
+    ranges, targets = [], resolve(doc, args["ids"])
+    for target in targets:
         a, b = 0, len(target.text)
         if args.get("find"):
             a = target.text.find(args["find"])
@@ -447,7 +672,7 @@ def format_text(desktop, args):
                 raise ToolError("%r is not in %r." % (args["find"], target.text[:80]))
             b = a + len(args["find"])
         ranges.append(target.cursor(a, b))
-    with undo_step(doc):
+    with undo_step(doc, targets):
         for cur in ranges:
             if args.get("style"):  # first: a style change can reset direct formatting
                 cur.ParaStyleName = args["style"]
@@ -457,14 +682,153 @@ def format_text(desktop, args):
 
 
 def track_changes(desktop, args):
-    doc = get_doc(desktop, args, edit=True)
+    doc = get_doc(desktop, args, edit=True, only=("text document",))
     doc.RecordChanges = bool(args["on"])
     return "Track changes is %s in %s." % ("on" if args["on"] else "off", doc.Title)
 
 
+def write_cells(desktop, args):
+    doc = get_doc(desktop, args, edit=True, only=("spreadsheet",))
+    sheet = get_sheet(doc, args)
+    start = get_range(sheet, args["start"]).RangeAddress
+    errors, written = [], 0
+    with undo_step(doc):
+        for r, row in enumerate(args["rows"]):
+            for c, value in enumerate(row):
+                if value is None:
+                    continue
+                cell = sheet.getCellByPosition(start.StartColumn + c, start.StartRow + r)
+                if isinstance(value, bool):
+                    cell.setFormula("=TRUE()" if value else "=FALSE()")
+                elif isinstance(value, (int, float)):
+                    cell.setValue(value)
+                elif value == "" or value[0] == "=":
+                    cell.setFormula(value)
+                elif re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+                    cell.setFormula(value)
+                    cell.NumberFormat = doc.NumberFormats.getStandardFormat(2, cell.CharLocale)
+                else:
+                    cell.setString(value)
+                written += 1
+        for r, row in enumerate(args["rows"]):
+            for c, value in enumerate(row):
+                cell = sheet.getCellByPosition(start.StartColumn + c, start.StartRow + r)
+                if value is not None and cell.getError():
+                    errors.append("%s%d %s: %s" % (column(start.StartColumn + c),
+                                                  start.StartRow + r + 1, value, cell.String))
+    return "Wrote %d cell(s) on sheet %s.%s" % (
+        written, sheet.Name, " Formula errors: " + "; ".join(errors) if errors else "")
+
+
+def format_cells(desktop, args):
+    doc = get_doc(desktop, args, edit=True, only=("spreadsheet",))
+    rng = get_range(get_sheet(doc, args), args["range"])
+    props = {}
+    if "bold" in args:
+        props["CharWeight"] = 150.0 if args["bold"] else 100.0
+    if "italic" in args:
+        props["CharPosture"] = uno.Enum(
+            "com.sun.star.awt.FontSlant", "ITALIC" if args["italic"] else "NONE")
+    if "size" in args:
+        props["CharHeight"] = float(args["size"])
+    if "color" in args:
+        props["CharColor"] = int(args["color"].lstrip("#"), 16)
+    if "background" in args:
+        props["CellBackColor"] = int(args["background"].lstrip("#"), 16)
+    if "wrap" in args:
+        props["IsTextWrapped"] = bool(args["wrap"])
+    if "align" in args:
+        props["HoriJustify"] = uno.Enum(
+            "com.sun.star.table.CellHoriJustify", args["align"].upper())
+    if "number_format" in args:
+        formats, locale = doc.NumberFormats, uno.createUnoStruct("com.sun.star.lang.Locale")
+        locale.Language, locale.Country = "en", "US"
+        key = formats.queryKey(args["number_format"], locale, False)
+        props["NumberFormat"] = key if key != -1 else formats.addNew(args["number_format"], locale)
+    with undo_step(doc):
+        for name, value in props.items():
+            rng.setPropertyValue(name, value)
+        if args.get("fit_width"):
+            rng.Columns.OptimalWidth = True
+    return "Formatted %s." % rng.AbsoluteName
+
+
+def edit_sheet(desktop, args):
+    doc = get_doc(desktop, args, edit=True, only=("spreadsheet",))
+    action, name = args["action"], args.get("name")
+    if action in ("add", "rename") and (not name or doc.Sheets.hasByName(name)):
+        raise ToolError("Pass a `name` no sheet has yet.")
+    if action == "delete" and not args.get("sheet"):
+        raise ToolError("Pass the `sheet` to delete.")
+    if action == "delete" and doc.Sheets.getCount() == 1:
+        raise ToolError("The only sheet cannot be deleted.")
+    sheet = get_sheet(doc, args)
+    with undo_step(doc):
+        if action == "add":
+            doc.Sheets.insertNewByName(name, doc.Sheets.getCount())
+        elif action == "rename":
+            sheet.Name = name
+        elif action == "delete":
+            doc.Sheets.removeByName(sheet.Name)
+        else:
+            verb, what = action.split("_")
+            at, count = str(args.get("at", "")), int(args.get("count", 1))
+            address = get_range(sheet, "A" + at if what == "rows" else at + "1").RangeAddress
+            lines, index = ((sheet.Rows, address.StartRow) if what == "rows"
+                            else (sheet.Columns, address.StartColumn))
+            (lines.insertByIndex if verb == "insert" else lines.removeByIndex)(index, count)
+    return "Done: %s. Sheets: %s" % (action, ", ".join(doc.Sheets.ElementNames))
+
+
+def add_slides(desktop, args):
+    doc = get_doc(desktop, args, edit=True, only=("presentation",))
+    pages = doc.DrawPages
+    at = int(args.get("after", pages.getCount()))
+    if not 0 < at <= pages.getCount():
+        raise ToolError("There are %d slides." % pages.getCount())
+    added = []
+
+    def add():
+        for i, new in enumerate(args["slides"]):
+            page = pages.insertNewByIndex(at - 1 + i)
+            page.Layout = 1 if new.get("content") else 19  # title and content / title only
+            page.getByIndex(0).setString(new["title"])
+            if new.get("content"):
+                page.getByIndex(1).setString(new["content"])
+            added.append(page)
+
+    def remove():
+        while added:
+            pages.remove(added.pop())
+
+    manager = doc.getUndoManager()
+    manager.lock()
+    try:
+        add()
+    finally:
+        manager.unlock()
+    manager.addUndoAction(SlideUndo(remove, add))
+    return "Added %d slide(s) after slide %d." % (len(args["slides"]), at)
+
+
+def delete_slides(desktop, args):
+    doc = get_doc(desktop, args, edit=True, only=("presentation",))
+    known = {whole.id: page for page, whole, _ in slides(doc)}
+    ids = set(args["ids"])
+    if not ids <= set(known):
+        raise ToolError("Stale or unknown slide id. Nothing was deleted; read it again.")
+    if len(ids) == len(known):
+        raise ToolError("A presentation needs at least one slide.")
+    with undo_step(doc):
+        for ident in ids:
+            doc.DrawPages.remove(known[ident])
+    return "Deleted %d slide(s)." % len(ids)
+
+
 TOOLS = {f.__name__: f for f in (
     list_documents, read_document, get_selection, replace_text, edit_paragraphs,
-    insert_paragraphs, delete_paragraphs, format_text, track_changes)}
+    insert_paragraphs, delete_paragraphs, format_text, track_changes,
+    write_cells, format_cells, edit_sheet, add_slides, delete_slides)}
 
 
 # ---------- updates ----------
@@ -608,6 +972,212 @@ def start(ctx):
     threading.Thread(target=update, args=(ctx,), daemon=True).start()
 
 
+# ---------- chat window ----------
+
+PROMPT = """You work inside a LibreOffice chat window. The user is looking at the open %s "%s".
+Do what they ask in that document with the libreoffice tools, then say in a sentence or two what you did.
+Answer in the user's language, in plain text without Markdown."""
+
+
+class Later(unohelper.Base, XCallback):
+    """Runs a function on the main thread."""
+
+    def __init__(self, ctx, function):
+        self.function = function
+        ctx.ServiceManager.createInstanceWithContext(
+            "com.sun.star.awt.AsyncCallback", ctx).addCallback(self, None)
+
+    def notify(self, _data):
+        self.function()
+
+
+def find_claude():
+    # Flatpak's PATH lacks the user's own folders
+    for path in ("~/.local/bin/claude", "~/.claude/local/claude"):
+        if os.access(os.path.expanduser(path), os.X_OK):
+            return os.path.expanduser(path)
+    return shutil.which("claude")
+
+
+class Chat(unohelper.Base, XActionListener, XKeyListener, XTopWindowListener, XWindowListener):
+    open = {}  # document id -> Chat
+
+    def __init__(self, ctx, frame, doc):
+        self.ctx, self.uid = ctx, doc.RuntimeUID
+        self.prompt = PROMPT % (kind(doc), doc.Title)
+        self.session = self.process = None
+        self.busy = self.closed = self.stopped = False
+        self.log = "Напишите, что сделать с документом. Enter отправляет, Shift+Enter переносит строку."
+        create = ctx.ServiceManager.createInstanceWithContext
+        model = create("com.sun.star.awt.UnoControlDialogModel", ctx)
+        model.Title, model.Width, model.Height = "Claude", 200, 270
+        model.Sizeable = model.Moveable = model.Closeable = True
+        for name, service, props in (
+                ("log", "Edit", {"MultiLine": True, "ReadOnly": True, "VScroll": True}),
+                ("input", "Edit", {"MultiLine": True, "VScroll": True}),
+                ("send", "Button", {"Label": "Отправить"})):
+            control = model.createInstance("com.sun.star.awt.UnoControl%sModel" % service)
+            control.Width, control.Height = 50, 14
+            for key, value in props.items():
+                control.setPropertyValue(key, value)
+            model.insertByName(name, control)
+        self.window = create("com.sun.star.awt.UnoControlDialog", ctx)
+        self.window.setModel(model)
+        parent = frame.ContainerWindow
+        self.window.setVisible(False)
+        self.window.createPeer(create("com.sun.star.awt.Toolkit", ctx), parent)
+        outer, size = parent.getPosSize(), self.window.getPosSize()
+        self.window.setPosSize(max(0, outer.Width - size.Width - 40), 160, 0, 0, 3)
+        self.view, self.input, self.button = map(
+            self.window.getControl, ("log", "input", "send"))
+        self.windowResized(None)
+        self.view.setText(self.log)
+        self.button.addActionListener(self)
+        self.input.addKeyListener(self)
+        self.window.addWindowListener(self)
+        self.window.addTopWindowListener(self)
+        frame.addEventListener(self)
+        self.window.setVisible(True)
+        self.input.setFocus()
+
+    def windowResized(self, _event):
+        size, gap = self.window.getPosSize(), 8
+        button = self.button.getPreferredSize()
+        width, entry = size.Width - 2 * gap, button.Height * 3
+        top = size.Height - gap - button.Height
+        self.button.setPosSize(size.Width - gap - button.Width - 20, top,
+                               button.Width + 20, button.Height, 15)
+        self.input.setPosSize(gap, top - gap - entry, width, entry, 15)
+        self.view.setPosSize(gap, gap, width, top - entry - 3 * gap, 15)
+
+    def say(self, text):
+        if self.closed:
+            return
+        self.log += "\n\n" + text
+        self.view.setText(self.log)
+        end = uno.createUnoStruct("com.sun.star.awt.Selection")
+        end.Min = end.Max = len(self.log.encode("utf-16-le")) // 2
+        self.view.setSelection(end)  # scrolls to the last line
+
+    def actionPerformed(self, _event):
+        if self.busy:
+            self.stop()
+        else:
+            self.send()
+
+    def keyReleased(self, event):
+        if event.KeyCode == 1280 and not event.Modifiers and not self.busy:  # Enter
+            self.send()
+
+    def send(self):
+        text = self.input.getText().strip()
+        if not text:
+            return
+        self.input.setText("")
+        self.say("Вы: " + text)
+        claude = find_claude()
+        if not claude:
+            self.say("Claude Code не найден. Установите его: https://claude.com/claude-code")
+            return
+        self.busy, self.stopped = True, False
+        self.button.getModel().Label = "Стоп"
+        self.window.getModel().Title = "Claude работает…"
+        threading.Thread(target=self.work, args=(claude, text), daemon=True).start()
+
+    def work(self, claude, text):
+        try:
+            answer = self.ask(claude, text)
+        except Exception as e:
+            answer = "Ошибка: %s" % e
+        Later(self.ctx, lambda: self.finish(answer))
+
+    def ask(self, claude, text):
+        server = {"command": "python3", "args": [os.path.join(DATA, "mcp_server.py")],
+                  "env": {"LIBRE_CODE_SOCKET": SOCKET, "LIBRE_CODE_DOCUMENT": self.uid}}
+        # No built-in tools: text inside a document must not be able to reach the computer.
+        command = [claude, "-p", "--output-format", "stream-json", "--verbose", "--tools", "",
+                   "--disable-slash-commands", "--strict-mcp-config",
+                   "--mcp-config", json.dumps({"mcpServers": {"libreoffice": server}}),
+                   "--allowedTools", "mcp__libreoffice", "--append-system-prompt", self.prompt]
+        if self.session:
+            command += ["--resume", self.session]
+        env = {k: v for k, v in os.environ.items()
+               if k != "LD_LIBRARY_PATH" and not k.startswith("PYTHON")}
+        env["DISABLE_AUTOUPDATER"] = "1"
+        self.process = subprocess.Popen(
+            command, cwd=DATA, env=env, text=True, encoding="utf-8", start_new_session=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if self.stopped:
+            self.stop()
+        with self.process as p:
+            p.stdin.write(text)
+            p.stdin.close()
+            result, other = None, []
+            for line in p.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    other.append(line)
+                    continue
+                if event.get("type") == "result":
+                    self.session = event.get("session_id")
+                    result = event.get("result") or ", ".join(event.get("errors", []))
+        if self.stopped:
+            return "Остановлено."
+        return result or "Claude Code не ответил. " + "".join(other[-5:])
+
+    def finish(self, answer):
+        self.busy = False
+        if not self.closed:
+            self.button.getModel().Label = "Отправить"
+            self.window.getModel().Title = "Claude"
+            self.say("Claude: " + answer)
+
+    def stop(self):
+        self.stopped = True
+        if self.process and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            Chat.open.pop(self.uid, None)
+            self.stop()
+            self.window.dispose()
+
+    def windowClosing(self, _event):
+        self.close()
+
+    def disposing(self, _event):  # the document window was closed
+        self.close()
+
+    def ignore(self, _event):
+        pass
+
+    keyPressed = windowMoved = windowShown = windowHidden = ignore
+    windowOpened = windowClosed = windowMinimized = windowNormalized = ignore
+    windowActivated = windowDeactivated = ignore
+
+
+class Open(unohelper.Base, XJobExecutor):
+    """The toolbar button."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def trigger(self, _args):
+        start(self.ctx)
+        desktop = self.ctx.ServiceManager.createInstanceWithContext(
+            "com.sun.star.frame.Desktop", self.ctx)
+        doc = desktop.getCurrentComponent()
+        if not kind(doc):
+            return
+        if doc.RuntimeUID in Chat.open:
+            Chat.open[doc.RuntimeUID].window.setFocus()
+        else:
+            Chat.open[doc.RuntimeUID] = Chat(self.ctx, doc.CurrentController.Frame, doc)
+
+
 class Job(unohelper.Base, XJob):
     def __init__(self, ctx):
         self.ctx = ctx
@@ -618,3 +1188,4 @@ class Job(unohelper.Base, XJob):
 
 g_ImplementationHelper = unohelper.ImplementationHelper()
 g_ImplementationHelper.addImplementation(Job, "org.librecode.Job", ("com.sun.star.task.Job",))
+g_ImplementationHelper.addImplementation(Open, "org.librecode.Open", ("com.sun.star.task.JobExecutor",))

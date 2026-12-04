@@ -12,4 +12,4 @@ mkdir -p -m 700 "$HOME/.local/share/libre-code"
 cp extension/mcp_server.py "$HOME/.local/share/libre-code/"
 claude mcp remove -s user libreoffice >/dev/null 2>&1 || true
 claude mcp add -s user libreoffice -- python3 "$HOME/.local/share/libre-code/mcp_server.py"
-echo "Готово. Откройте документ в LibreOffice и запустите claude."
+echo "Готово. Откройте документ в LibreOffice и нажмите кнопку Claude на панели инструментов."
