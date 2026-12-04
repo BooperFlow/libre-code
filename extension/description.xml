@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<description xmlns="http://openoffice.org/extensions/description/2006">
+  <identifier value="org.librecode.extension"/>
+  <version value="1.0.0"/>
+  <display-name><name lang="en">Libre Code (Claude Code)</name></display-name>
+</description>
